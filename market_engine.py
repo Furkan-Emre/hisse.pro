@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
@@ -23,7 +24,7 @@ from ai_firsat_tam_surum import (
     _normalise_columns,
     _symbols,
     add_indicators,
-    fetch_market_data,
+    fetch_market_data as _legacy_fetch_market_data,
     get_crypto_universe,
     predict_up_probability,
     score_opportunity,
@@ -32,6 +33,21 @@ from ai_firsat_tam_surum import (
 LOGGER = logging.getLogger(__name__)
 BINANCE_BASE_URL = "https://data-api.binance.vision"
 GRAM_ALTIN_DIVISOR = 31.1035
+YAHOO_CHART_HOSTS = (
+    "https://query1.finance.yahoo.com",
+    "https://query2.finance.yahoo.com",
+)
+YAHOO_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json,text/plain,*/*",
+}
+BINANCE_FALLBACK_SYMBOLS = {
+    "GC=F": "PAXGUSDT",
+    "USDTRY=X": "USDTTRY",
+}
 
 # These are broad candidate universes; membership and Shariah status must be verified.
 BIST_100_SYMBOLS = _symbols(
@@ -128,6 +144,7 @@ _ALIASES: dict[str, str] = {
     "dolar tl": "Dolar/TL",
     "usdtry": "Dolar/TL",
     "usd try": "Dolar/TL",
+    "usdttry": "Dolar/TL",
     "euro": "Euro/TL",
     "avro": "Euro/TL",
     "euro tl": "Euro/TL",
@@ -207,6 +224,8 @@ _BINANCE_CACHE: list[dict[str, Any]] = []
 _BINANCE_CACHE_AT = 0.0
 _BINANCE_LOCK = threading.Lock()
 _BIST_LOOKUP = set(BIST_100_SYMBOLS) | set(BIST_PARTICIPATION_SYMBOLS)
+_US_LOOKUP = set(US_SP_NASDAQ_SYMBOLS) | set(US_PARTICIPATION_SYMBOLS)
+_COMMODITY_SYMBOLS = {symbol for _, symbol in COMMODITY_FOREX_ASSETS.values()}
 _PARTICIPATION_CRYPTO = set(PARTICIPATION_CRYPTO_EXCLUSIONS)
 
 
@@ -261,6 +280,38 @@ def _crypto_symbol(query: str, tickers: list[dict[str, Any]]) -> str | None:
             return None
     pair = f"{candidate}USDT"
     return pair if pair in available else None
+
+
+def has_market_asset_intent(query: str) -> bool:
+    """Return whether text explicitly names a known market asset or ticker."""
+    normalized = _normalize_query(query)
+    if not normalized:
+        return False
+    for alias in _ALIASES:
+        if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", normalized):
+            return True
+    if any(
+        re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", normalized)
+        for name in _CRYPTO_NAME_ALIASES
+    ):
+        return True
+
+    known_symbols = _BIST_LOOKUP | _US_LOOKUP | _COMMODITY_SYMBOLS
+    candidates = re.findall(r"(?<!\w)\$?[A-Za-z][A-Za-z0-9.^=]{0,14}(?!\w)", query)
+    for candidate in candidates:
+        symbol = candidate.lstrip("$").upper()
+        if symbol in known_symbols or symbol.endswith((".IS", "=X")) or symbol.startswith("^"):
+            return True
+        if not candidate.isupper() or len(symbol) < 2 or symbol in {
+            "HI", "HEY", "HELLO", "THANKS", "THANK", "OKAY", "OK",
+        }:
+            continue
+        try:
+            if _crypto_symbol(symbol, _binance_tickers()):
+                return True
+        except (requests.RequestException, RuntimeError, ValueError):
+            LOGGER.debug("Could not verify possible crypto symbol.")
+    return False
 
 
 def _extract_symbol(text: str) -> str:
@@ -378,6 +429,192 @@ def resolve_asset(query: str) -> ResolvedAsset:
     return ResolvedAsset("ABD", global_symbol, global_symbol, global_symbol)
 
 
+def _fetch_twelve_data(
+    asset: Asset,
+    interval: str,
+    api_key: str,
+) -> pd.DataFrame:
+    params: dict[str, Any] = {
+        "symbol": asset.symbol.removesuffix(".IS"),
+        "interval": _interval_for_provider(interval),
+        "outputsize": 500,
+        "apikey": api_key,
+        "format": "JSON",
+    }
+    if asset.market == "BIST":
+        params["exchange"] = "BIST"
+    response = requests.get(
+        "https://api.twelvedata.com/time_series",
+        params=params,
+        timeout=20,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("status") == "error" or not payload.get("values"):
+        raise ValueError(str(payload.get("message", "TwelveData returned no candles.")))
+    frame = pd.DataFrame(payload["values"])
+    if "volume" not in {str(column).casefold() for column in frame.columns}:
+        frame["volume"] = 0
+    frame.index = pd.to_datetime(frame.pop("datetime"), utc=True, errors="coerce")
+    result = _normalise_columns(frame)
+    if result.empty:
+        raise ValueError(f"TwelveData returned no valid candles for {asset.symbol}.")
+    return result
+
+
+def _fetch_yahoo_chart(asset: Asset, interval: str) -> pd.DataFrame:
+    encoded_symbol = quote(asset.symbol, safe="^=.")
+    provider_interval = _interval_for_provider(interval)
+    errors: list[str] = []
+    for host in YAHOO_CHART_HOSTS:
+        try:
+            response = requests.get(
+                f"{host}/v8/finance/chart/{encoded_symbol}",
+                params={"interval": provider_interval, "range": "5d"},
+                headers=YAHOO_BROWSER_HEADERS,
+                timeout=15,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            chart = payload.get("chart", {})
+            if chart.get("error"):
+                raise ValueError(str(chart["error"].get("description", "Yahoo chart error.")))
+            results = chart.get("result") or []
+            if not results:
+                raise ValueError("Yahoo chart returned no result.")
+            result = results[0]
+            timestamps = result.get("timestamp") or []
+            quote_data = result.get("indicators", {}).get("quote") or []
+            if not timestamps or not quote_data:
+                raise ValueError("Yahoo chart returned no candle data.")
+            values = quote_data[0]
+            volume = values.get("volume")
+            if not isinstance(volume, list) or len(volume) != len(timestamps):
+                volume = [0] * len(timestamps)
+            frame = pd.DataFrame(
+                {
+                    "Open": values.get("open", []),
+                    "High": values.get("high", []),
+                    "Low": values.get("low", []),
+                    "Close": values.get("close", []),
+                    "Volume": volume,
+                },
+                index=pd.to_datetime(timestamps, unit="s", utc=True),
+            )
+            frame["Volume"] = pd.to_numeric(frame["Volume"], errors="coerce").fillna(0)
+            candles = _normalise_columns(frame)
+            if candles.empty:
+                raise ValueError("Yahoo chart returned no valid OHLC candles.")
+            return candles
+        except Exception as error:
+            LOGGER.warning(
+                "Yahoo chart failed for %s on %s (%s).",
+                asset.symbol,
+                host,
+                type(error).__name__,
+            )
+            errors.append(f"{host}: {type(error).__name__}")
+    raise RuntimeError(
+        f"Yahoo chart endpoints failed for {asset.symbol}: {'; '.join(errors)}"
+    )
+
+
+def _fetch_binance_klines(symbol: str, interval: str) -> pd.DataFrame:
+    response = requests.get(
+        f"{BINANCE_BASE_URL}/api/v3/klines",
+        params={"symbol": symbol, "interval": _interval_for_provider(interval), "limit": 300},
+        timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"Binance returned no candles for {symbol}.")
+    frame = pd.DataFrame(
+        rows,
+        columns=[
+            "Open time", "Open", "High", "Low", "Close", "Volume",
+            "Close time", "Quote volume", "Trades", "Taker base",
+            "Taker quote", "Ignore",
+        ],
+    )
+    frame.index = pd.to_datetime(frame.pop("Open time"), unit="ms", utc=True)
+    return _normalise_columns(frame)
+
+
+def _fetch_binance_live_price(symbol: str) -> float | None:
+    try:
+        response = requests.get(
+            f"{BINANCE_BASE_URL}/api/v3/ticker/price",
+            params={"symbol": symbol},
+            timeout=10,
+        )
+        response.raise_for_status()
+        price = float(response.json()["price"])
+        return price if np.isfinite(price) and price > 0 else None
+    except (requests.RequestException, KeyError, TypeError, ValueError):
+        LOGGER.info("Binance spot quote is unavailable for %s.", symbol)
+        return None
+
+
+def _fetch_binance_fallback(asset: Asset, interval: str) -> pd.DataFrame:
+    symbol = BINANCE_FALLBACK_SYMBOLS.get(asset.symbol, asset.symbol)
+    candles = _fetch_binance_klines(symbol, interval)
+    live_price = _fetch_binance_live_price(symbol)
+    if live_price is not None:
+        last_index = candles.index[-1]
+        candles.loc[last_index, "Close"] = live_price
+        candles.loc[last_index, "High"] = max(float(candles.loc[last_index, "High"]), live_price)
+        candles.loc[last_index, "Low"] = min(float(candles.loc[last_index, "Low"]), live_price)
+    return candles
+
+
+def fetch_market_data(
+    asset: Asset,
+    interval: str,
+    twelve_data_api_key: str | None = None,
+) -> pd.DataFrame:
+    """Fetch candles from TwelveData, Yahoo Chart, Binance spot, then yfinance."""
+    if asset.market == "Kripto":
+        return _legacy_fetch_market_data(asset, interval, twelve_data_api_key)
+
+    if twelve_data_api_key:
+        try:
+            return _fetch_twelve_data(asset, interval, twelve_data_api_key)
+        except Exception as error:
+            LOGGER.warning(
+                "TwelveData failed for %s (%s); trying Yahoo Chart.",
+                asset.symbol,
+                type(error).__name__,
+            )
+
+    try:
+        return _fetch_yahoo_chart(asset, interval)
+    except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError) as error:
+        LOGGER.warning(
+            "Yahoo Chart unavailable for %s (%s).",
+            asset.symbol,
+            type(error).__name__,
+        )
+
+    if asset.symbol in BINANCE_FALLBACK_SYMBOLS:
+        try:
+            return _fetch_binance_fallback(asset, interval)
+        except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError) as error:
+            LOGGER.warning(
+                "Binance fallback unavailable for %s (%s); trying yfinance.",
+                asset.symbol,
+                type(error).__name__,
+            )
+
+    try:
+        return _legacy_fetch_market_data(asset, interval, None)
+    except Exception as error:
+        raise RuntimeError(
+            f"Could not retrieve market candles for {asset.symbol} from TwelveData, "
+            "Yahoo Chart, Binance, or yfinance."
+        ) from error
+
+
 def _fetch_gram_gold(interval: str, api_key: str | None) -> pd.DataFrame:
     gold = fetch_market_data(Asset("Emtia/Döviz", "GC=F"), interval, api_key)
     fx = fetch_market_data(Asset("Emtia/Döviz", "USDTRY=X"), interval, api_key)
@@ -425,19 +662,20 @@ def analyze_asset(
     twelve_data_api_key: str | None = None,
 ) -> dict[str, Any]:
     asset = query if isinstance(query, ResolvedAsset) else resolve_asset(query)
+    participation_warning = False
     if participation_mode and asset.market == "BIST":
         symbol = asset.symbol.removesuffix(".IS").upper()
         if symbol not in set(BIST_PARTICIPATION_SYMBOLS):
-            raise ValueError(f"{symbol} katılım filtresindeki BIST aday listesinde değil.")
+            participation_warning = True
     if participation_mode and asset.market == "ABD":
         if asset.symbol.upper() not in set(US_PARTICIPATION_SYMBOLS):
-            raise ValueError(f"{asset.symbol} katılım filtresindeki ABD aday listesinde değil.")
+            participation_warning = True
     if participation_mode and asset.is_crypto:
         base = asset.symbol.removesuffix("USDT")
         if base in _PARTICIPATION_CRYPTO or any(
             keyword in base for keyword in ("DOGE", "SHIB", "PEPE", "FLOKI", "BONK", "MEME")
         ):
-            raise ValueError(f"{asset.display_name} katılım filtresindeki aday listesinde yer almıyor.")
+            participation_warning = True
 
     candle_interval = _interval_for_provider(interval)
     candles = (
@@ -461,6 +699,12 @@ def analyze_asset(
     score, rocket = score_opportunity(frame, ai_probability)
     atr = float(latest["ATR"]) if pd.notna(latest["ATR"]) else close * 0.01
     crypto_ticker = None
+    candles_per_day = {"5m": 288, "15m": 96, "60m": 24, "1h": 24}.get(interval, 24)
+    previous_close = (
+        float(frame["Close"].iloc[-candles_per_day - 1])
+        if len(frame) > candles_per_day
+        else None
+    )
     if asset.is_crypto:
         crypto_ticker = next(
             (row for row in _binance_tickers() if row.get("symbol") == asset.data_symbol),
@@ -468,15 +712,18 @@ def analyze_asset(
         )
         if crypto_ticker and crypto_ticker.get("lastPrice"):
             close = float(crypto_ticker["lastPrice"])
-        change_24h = _get_24h_change(asset, close, crypto_ticker)
-        if asset.is_gram_gold or change_24h == 0:
-            candles_per_day = {"5m": 288, "15m": 96, "60m": 24, "1h": 24}.get(
-                interval, 24
-            )
-            if len(frame) > candles_per_day:
-                previous_close = float(frame["Close"].iloc[-candles_per_day - 1])
-                if previous_close:
-                    change_24h = (close / previous_close - 1) * 100
+        if crypto_ticker:
+            change_24h = _get_24h_change(asset, close, crypto_ticker)
+        elif previous_close:
+            change_24h = (close / previous_close - 1) * 100
+        else:
+            change_24h = 0.0
+    else:
+        change_24h = (
+            (close / previous_close - 1) * 100
+            if previous_close
+            else _get_24h_change(asset, close, None)
+        )
     support = close - 1.5 * atr
     resistance = close + 1.5 * atr
     stop_loss = close - 1.5 * atr
@@ -505,6 +752,7 @@ def analyze_asset(
         "score": score,
         "rocket": rocket,
         "signal": "🚀 FIRLAYABİLİR" if rocket else ("İzle" if score >= 50 else "Bekle"),
+        "participation_warning": participation_warning,
         "last_candle": frame.index[-1],
     }
 

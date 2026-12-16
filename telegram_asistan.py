@@ -7,6 +7,7 @@ import hmac
 import logging
 import os
 import queue
+import re
 import secrets
 import threading
 import time
@@ -21,6 +22,7 @@ from flask import Flask, jsonify, request
 from market_engine import (
     COMMODITY_FOREX_ASSETS,
     analyze_asset,
+    has_market_asset_intent,
     resolve_asset,
     scan_market,
 )
@@ -169,6 +171,80 @@ def _help_text() -> str:
     )
 
 
+def _normalize_chat_text(text: str) -> str:
+    translation = str.maketrans(
+        {"ı": "i", "İ": "i", "ğ": "g", "Ğ": "g", "ü": "u", "Ü": "u",
+         "ş": "s", "Ş": "s", "ö": "o", "Ö": "o", "ç": "c", "Ç": "c"}
+    )
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9? ]+", " ", text.translate(translation).casefold())).strip()
+
+
+_SMALLTALK_MESSAGES = {
+    "naber", "ne haber", "selam", "merhaba", "nasilsin", "gunaydin",
+    "iyi gunler", "iyi aksamlar", "iyi geceler", "tesekkurler",
+    "tesekkur ederim", "sagol", "sag ol", "saol", "eyvallah",
+    "kimsin", "sen kimsin", "ne yapabilirsin", "ne ise yariyorsun",
+    "yardim", "help", "hello", "hi", "hey", "thanks", "good morning",
+    "good evening", "what can you do", "ok", "okay", "evet", "hayir",
+    "harika", "super", "mukemmel", "anladim", "naber nasilsin",
+    "ne dusunuyorsun",
+}
+_SMALLTALK_WORDS = {
+    word for phrase in _SMALLTALK_MESSAGES for word in phrase.split()
+} | {"kardesim", "cok", "ya"}
+_CHAT_FILLER_WORDS = {
+    "a", "acaba", "and", "bana", "ben", "bir", "bugun", "can", "canim",
+    "de", "da", "dersin", "eder", "ederim", "ediyorsun", "gecer", "gibi",
+    "demek", "how", "i", "icin", "ile", "is", "it", "iyi", "konusunda",
+    "mi", "misin", "misiniz", "mu", "musun", "my", "nasilsin", "ne", "neden",
+    "nedir", "neydi", "nasil", "hangi", "hisseyi", "alayim", "almaliyim",
+    "olur", "onerirsin", "please", "secilir", "sen", "sence", "simdi", "su",
+    "thanks", "the", "today", "what", "you", "yapilir", "yapiyor", "et",
+    "eder", "calisir", "isler", "duser", "yukselir", "dusunuyorsun", "bu",
+}
+_GENERAL_CHAT_TOPICS = {
+    "hava", "weather", "hayat", "life", "matematik", "tarih", "history",
+    "ekonomi", "economy", "finans", "finance", "borsa", "piyasa", "piyasalar",
+    "market", "markets", "stock", "stocks", "hisse", "hissesi", "hisseler",
+    "coin", "kripto", "yatirim", "investment", "investing",
+    "dunya", "universe", "yardim", "help", "yapay", "zeka",
+}
+
+
+def _is_smalltalk_or_general_question(text: str) -> bool:
+    normalized = _normalize_chat_text(text)
+    plain_text = normalized.replace("?", "").strip()
+    if plain_text in _SMALLTALK_MESSAGES:
+        return True
+    if has_market_asset_intent(text):
+        return False
+
+    words = plain_text.split()
+    if words and all(word in _SMALLTALK_WORDS for word in words):
+        return True
+    meaningful = [
+        word for word in words
+        if word not in _CHAT_FILLER_WORDS and word not in _GENERAL_CHAT_TOPICS
+    ]
+    if not meaningful:
+        return True
+    if "?" in normalized:
+        if len(meaningful) == 1 and meaningful[0] not in _GENERAL_CHAT_TOPICS:
+            return False
+        return True
+    return len(words) >= 4
+
+
+def _built_in_chat_reply() -> str:
+    return (
+        "Merhaba! Ben hisse.pro piyasa asistanıyım. 😊\n"
+        "Şunları sorabilirsin:\n"
+        "• “THYAO nasıl?” veya “NVDA analizi”\n"
+        "• “Bitcoin ne durumda?” veya “bana fırsat tara”\n"
+        "• “Gram altın”, “dolar” ya da “gümüş”"
+    )
+
+
 def _format_price(value: float) -> str:
     return f"{value:,.6g}"
 
@@ -182,6 +258,8 @@ def _format_analysis(
     footer = DISCLAIMER
     if participation_mode:
         footer += "\nKatılım listeleri aday taramasıdır; resmi/bağlayıcı uygunluk teyidi değildir."
+    if result.get("participation_warning"):
+        footer += "\n⚠️ Not: Bu varlık Katılım aday listesinde bulunmamaktadır."
     return (
         f"📊 {result['display_name']} ({result['market']})\n"
         f"💵 Fiyat: {_format_price(result['price'])} | 24s: {result['change_24h_pct']:+.2f}%\n"
@@ -260,7 +338,8 @@ def _gemini_reply(question: str, market_context: str) -> str | None:
         client = genai.Client(api_key=api_key)
         model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
         prompt = (
-            "Sen Türkçe yanıt veren, kısa ve temkinli bir piyasa bilgi asistanısın. "
+            "Sen samimi, doğal Türkçe konuşan ve temkinli bir piyasa bilgi asistanısın. "
+            "Selamlaşma ve genel sohbette sıcak, doğrudan yanıt ver. "
             "Yalnızca aşağıdaki canlı piyasa bağlamındaki sayıları veri olarak kullan; "
             "olmayan fiyatı, haberi veya kesinliği uydurma. Kişiye al/sat talimatı verme, "
             "belirsizlikleri ve bunun yatırım tavsiyesi olmadığını kısaca belirt.\n\n"
@@ -412,6 +491,13 @@ def _process_user_message(chat_id: int | str, user_id: int | str, text: str) -> 
     if any(word in normalized for word in ("emtia ozeti", "emtia özeti", "doviz ozeti", "döviz özeti", "altin gumus doviz", "altın gümüş döviz")):
         report, context = _commodity_summary(preferences)
         _send_message(chat_id, _gemini_reply(stripped, context) or report)
+        return
+
+    if _is_smalltalk_or_general_question(stripped):
+        _send_message(
+            chat_id,
+            _gemini_reply(stripped, "") or _built_in_chat_reply(),
+        )
         return
 
     try:
