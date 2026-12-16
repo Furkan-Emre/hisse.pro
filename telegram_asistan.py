@@ -218,15 +218,47 @@ def _format_scan(results: list[dict[str, Any]], errors: list[str], title: str) -
     return "\n".join(lines)
 
 
+def _built_in_financial_reply(question: str, market_context: str) -> str:
+    """Provide a useful Turkish response when the optional Gemini service is unavailable."""
+    try:
+        context = json.loads(market_context) if market_context else None
+        if isinstance(context, dict) and {
+            "display_name", "market", "price", "symbol", "score", "ai_probability",
+            "change_24h_pct", "ema9", "ema21", "rsi", "macd", "vwap",
+            "volume_ratio", "bb_squeeze", "support", "resistance",
+            "take_profit", "stop_loss", "signal",
+        } <= context.keys():
+            return _format_analysis(context)
+        if isinstance(context, list) and context:
+            results = [
+                result for result in context
+                if isinstance(result, dict) and {
+                    "display_name", "market", "price", "symbol", "score",
+                    "ai_probability", "change_24h_pct", "volume_ratio",
+                    "take_profit", "stop_loss", "signal",
+                } <= result.keys()
+            ]
+            if results:
+                return _format_scan(results, [], "Canlı piyasa özeti")
+    except Exception:
+        LOGGER.exception("Built-in financial response could not format market context.")
+    return (
+        "Şu anda gelişmiş sohbet modeline erişemiyorum. Finansal değerlendirmede "
+        "güncel fiyatı, işlem hacmini, trendi ve risk seviyesini birlikte kontrol et; "
+        "tek bir göstergeye dayanarak karar verme. Belirli bir varlığın canlı teknik "
+        f"analizi için sembolünü yazabilirsin. (Sorun: {question[:120]})\n\n{DISCLAIMER}"
+    )
+
+
 def _gemini_reply(question: str, market_context: str) -> str | None:
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
+    if not os.getenv("GEMINI_API_KEY", "").strip():
         return None
     try:
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
         from google import genai
 
         client = genai.Client(api_key=api_key)
-        model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
         prompt = (
             "Sen Türkçe yanıt veren, kısa ve temkinli bir piyasa bilgi asistanısın. "
             "Yalnızca aşağıdaki canlı piyasa bağlamındaki sayıları veri olarak kullan; "
@@ -246,7 +278,7 @@ def _gemini_reply(question: str, market_context: str) -> str | None:
         return text or None
     except Exception:
         LOGGER.exception("Optional Gemini response generation failed.")
-        return None
+        return _built_in_financial_reply(question, market_context)
 
 
 def _analyze_message(text: str, preferences: dict[str, Any]) -> tuple[str, str]:
@@ -612,7 +644,9 @@ def main() -> int:
         LOGGER.error("TG_TOKEN ortam değişkeni tanımlanmalıdır.")
         return 2
     threading.Thread(target=_worker, name="telegram-update-worker", daemon=True).start()
-    webhook_url = os.getenv("WEBHOOK_URL", "").strip()
+    webhook_url = (
+        os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
+    ).strip()
     if webhook_url:
         try:
             endpoint = _webhook_endpoint(webhook_url)
@@ -630,7 +664,12 @@ def main() -> int:
             return 1
         port = int(os.getenv("PORT", "10000"))
         LOGGER.info("Starting webhook server on port %d.", port)
-        app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
+        app.run(
+            host="0.0.0.0",
+            port=int(os.getenv("PORT", "10000")),
+            threaded=True,
+            use_reloader=False,
+        )
         return 0
     LOGGER.info("Starting Telegram long polling.")
     try:
