@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: hisse-pro-telegram-asistan
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python telegram_asistan.py
+    healthCheckPath: /health
+    envVars:
+      - key: TG_TOKEN
+        sync: false
+      - key: WEBHOOK_URL
+        sync: false
+      - key: ALLOWED_CHAT_ID
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TWELVE_DATA_API_KEY
+        sync: false

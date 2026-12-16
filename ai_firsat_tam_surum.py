@@ -207,7 +207,11 @@ def fetch_market_data(
             frame.index = pd.to_datetime(frame.pop("datetime"), utc=True, errors="coerce")
             return _normalise_columns(frame)
         except (requests.RequestException, ValueError, KeyError) as error:
-            LOGGER.warning("TwelveData failed for %s; using yfinance: %s", asset.symbol, error)
+            LOGGER.warning(
+                "TwelveData failed for %s (%s); using yfinance",
+                asset.symbol,
+                type(error).__name__,
+            )
 
     frame = yf.download(
         asset.symbol,
